@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:go_router/go_router.dart';
+import '../data/auth.dart';
 import '../features/auth/login_screen.dart';
 import '../features/auth/gym_select_screen.dart';
 import '../features/dashboard/dashboard_screen.dart';
@@ -11,10 +12,20 @@ import '../features/visits/entrance_screen.dart';
 import '../features/finance/finance_screen.dart';
 import '../features/analytics/analytics_screen.dart';
 import '../features/settings/settings_screen.dart';
+import '../features/requests/requests_screen.dart';
 import 'shell.dart';
 
 final router = GoRouter(
   initialLocation: '/login',
+  refreshListenable: auth,
+  redirect: (context, state) {
+    final loc = state.uri.path;
+    if (!auth.signedIn) return loc == '/login' ? null : '/login';
+    if (!auth.gymChosen) return loc == '/gyms' ? null : '/gyms';
+    if (loc == '/login' || loc == '/gyms') return auth.homePath;
+    if (!auth.canOpen(loc)) return auth.homePath;
+    return null;
+  },
   routes: [
     GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
     GoRoute(path: '/gyms', builder: (context, state) => const GymSelectScreen()),
@@ -39,6 +50,7 @@ final router = GoRouter(
         GoRoute(path: '/finance', builder: (context, state) => const FinanceScreen()),
         GoRoute(path: '/analytics', builder: (context, state) => const AnalyticsScreen()),
         GoRoute(path: '/settings', builder: (context, state) => const SettingsScreen()),
+        GoRoute(path: '/requests', builder: (context, state) => const RequestsScreen()),
       ],
     ),
   ],

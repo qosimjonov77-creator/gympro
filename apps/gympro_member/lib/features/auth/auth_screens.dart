@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import '../../app/theme.dart';
+import '../../data/member_auth.dart';
 import '../../data/store.dart';
 import '../../services/device.dart';
 import '../../shared/widgets.dart';
@@ -112,7 +113,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       );
 }
 
-/// M-03
+/// M-03: telefon raqami
 class PhoneScreen extends StatefulWidget {
   const PhoneScreen({super.key});
   @override
@@ -131,8 +132,7 @@ class _PhoneScreenState extends State<PhoneScreen> {
               const SizedBox(height: 40),
               const Text('Telefon raqamingiz', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
               const SizedBox(height: 8),
-              const Text('Zal bazasidagi raqamingizni kiriting. SMS kod yuboramiz.',
-                  style: TextStyle(color: AppColors.muted)),
+              const Text('Zal bazasidagi raqamingizni kiriting.', style: TextStyle(color: AppColors.muted)),
               const SizedBox(height: 28),
               TextField(
                 controller: c,
@@ -141,7 +141,7 @@ class _PhoneScreenState extends State<PhoneScreen> {
                 decoration: const InputDecoration(prefixIcon: Icon(Icons.phone_outlined)),
               ),
               const Spacer(),
-              LimeButton('Kod yuborish', onPressed: () {
+              LimeButton('Davom etish', onPressed: () {
                 final digits = c.text.replaceAll(RegExp(r'[^0-9]'), '');
                 if (digits.length < 12) {
                   toast(context, 'Raqamni to\'liq kiriting (+998 XX XXX XX XX)');
@@ -155,7 +155,7 @@ class _PhoneScreenState extends State<PhoneScreen> {
       );
 }
 
-/// M-04
+/// M-04: parol (birinchi kirishda yangi parol o'ylab topiladi)
 class SmsScreen extends StatefulWidget {
   final String phone;
   const SmsScreen({super.key, required this.phone});
@@ -164,7 +164,26 @@ class SmsScreen extends StatefulWidget {
 }
 
 class _SmsScreenState extends State<SmsScreen> {
-  final c = TextEditingController();
+  final pass = TextEditingController();
+  bool busy = false;
+  bool hide = true;
+
+  Future<void> _submit() async {
+    if (busy) return;
+    if (pass.text.length < 6) {
+      toast(context, 'Parol kamida 6 belgidan iborat bo\'lsin');
+      return;
+    }
+    setState(() => busy = true);
+    final err = await MemberAuth.signIn(widget.phone, pass.text);
+    if (!mounted) return;
+    setState(() => busy = false);
+    if (err != null) {
+      toast(context, err);
+      return;
+    }
+    context.go('/found?p=${Uri.encodeComponent(widget.phone)}');
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -175,43 +194,37 @@ class _SmsScreenState extends State<SmsScreen> {
         body: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('SMS kod', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
+            const Text('Parol', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
             const SizedBox(height: 8),
-            Text('${widget.phone} raqamiga 6 xonali kod yuborildi.', style: const TextStyle(color: AppColors.muted)),
+            Text(widget.phone, style: const TextStyle(color: AppColors.muted)),
             const SizedBox(height: 4),
-            const Text('Test rejim: istalgan 6 xonali kod qabul qilinadi.',
+            const Text('Birinchi marta kirsangiz, yangi parol o\'ylab toping (kamida 6 belgi). Keyingi safar shu parolni kiritasiz.',
                 style: TextStyle(color: AppColors.muted, fontSize: 12)),
             const SizedBox(height: 28),
             TextField(
-              controller: c,
-              keyboardType: TextInputType.number,
-              maxLength: 6,
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 28, letterSpacing: 10, fontWeight: FontWeight.w700),
+              controller: pass,
+              obscureText: hide,
+              style: const TextStyle(fontSize: 20),
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.lock_outline),
+                suffixIcon: IconButton(
+                  icon: Icon(hide ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+                  onPressed: () => setState(() => hide = !hide),
+                ),
+              ),
+              onSubmitted: (_) => _submit(),
             ),
             const Spacer(),
-            LimeButton('Tasdiqlash', onPressed: () {
-              if (c.text.trim().length != 6) {
-                toast(context, '6 xonali kodni kiriting');
-                return;
-              }
-              context.go('/found?p=${Uri.encodeComponent(widget.phone)}');
-            }),
+            LimeButton(busy ? 'Kutilmoqda...' : 'Kirish', onPressed: _submit),
           ]),
         ),
       );
 }
 
 /// M-05
-class FoundScreen extends StatefulWidget {
+class FoundScreen extends StatelessWidget {
   final String phone;
   const FoundScreen({super.key, required this.phone});
-  @override
-  State<FoundScreen> createState() => _FoundScreenState();
-}
-
-class _FoundScreenState extends State<FoundScreen> {
-  final name = TextEditingController();
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -228,13 +241,9 @@ class _FoundScreenState extends State<FoundScreen> {
               const SizedBox(height: 20),
               const Text('Profil topildi', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
               const SizedBox(height: 8),
-              Text('${widget.phone} raqami a\'zo profiliga bog\'landi.', style: const TextStyle(color: AppColors.muted)),
+              Text('${store.name}, $phone raqami a\'zo profiliga bog\'landi.',
+                  style: const TextStyle(color: AppColors.muted)),
               const SizedBox(height: 24),
-              TextField(controller: name, decoration: const InputDecoration(labelText: 'Ismingiz (test rejim)')),
-              const SizedBox(height: 6),
-              const Text('Firebase ulanganda ism zal bazasidan avtomatik olinadi.',
-                  style: TextStyle(fontSize: 12, color: AppColors.muted)),
-              const SizedBox(height: 20),
               const AppCard(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('Ruxsatlar', style: TextStyle(fontWeight: FontWeight.w800)),
@@ -261,7 +270,6 @@ class _FoundScreenState extends State<FoundScreen> {
               const Spacer(),
               LimeButton('Davom etish', onPressed: () async {
                 await requestAppPermissions();
-                store.login(widget.phone, name.text);
                 if (context.mounted) context.go('/home');
               }),
             ]),

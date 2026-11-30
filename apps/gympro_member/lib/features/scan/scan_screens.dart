@@ -25,8 +25,7 @@ class _ScanScreenState extends State<ScanScreen> {
   Future<void> _process(String raw) async {
     if (handled) return;
     handled = true;
-    final dist = await distanceToGym();
-    final r = store.scan(raw, distanceM: dist);
+    final r = await store.scanRemote(raw, distance: distanceToGym);
     if (!mounted) return;
     context.go(r.ok ? '/granted' : '/denied');
   }
@@ -98,7 +97,7 @@ class _ScanScreenState extends State<ScanScreen> {
             child: SafeArea(
               top: false,
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const Text('Kamera ishlamasa (test rejim): QR matnini kiriting',
+                const Text('Kamera ishlamasa: admin panel Kirish ekranidagi Test uchun havolasini shu yerga qo\'ying',
                     style: TextStyle(color: AppColors.muted, fontSize: 12)),
                 const SizedBox(height: 8),
                 Wrap(spacing: 8, children: [

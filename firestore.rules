@@ -1,0 +1,135 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function gymDoc(g) { return /databases/$(db)/documents/gyms/$(g); }
+    function staffDoc(g) { return /databases/$(db)/documents/gyms/$(g)/staff/$(request.auth.uid); }
+    function isStaff(g) { return signedIn() && exists(staffDoc(g)) && get(staffDoc(g)).data.active == true; }
+    function hasRole(g, roles) { return isStaff(g) && get(staffDoc(g)).data.role in roles; }
+    function cashier(g) { return hasRole(g, ['owner', 'admin', 'reception']); }
+
+    // a'zo hujjati va uning shu hisobga bog'langanligi
+    function memberDoc(g, id) { return /databases/$(db)/documents/gyms/$(g)/members/$(id); }
+    function linkedMember(g, id) {
+      return signedIn() && id is string && exists(memberDoc(g, id))
+        && get(memberDoc(g, id)).data.get('uid', null) == request.auth.uid;
+    }
+    // a'zo hujjatidagi obuna keshi (admin sotuvda yozadi): subStart <= hozir < subEnd + 1 kun
+    function subActive(g, id) {
+      let m = get(memberDoc(g, id)).data;
+      return m.get('subStart', null) != null && m.get('subEnd', null) != null
+        && m.subStart <= request.time && request.time < m.subEnd + duration.value(1, 'd');
+    }
+    // kirish ekrani tokeni: joriy (expiresAt gacha) yoki oldingisi (prevExpiresAt gacha)
+    function entranceOk(g, t) {
+      let e = get(/databases/$(db)/documents/gyms/$(g)/entrance/current).data;
+      return t is string
+        && ((e.token == t && request.time < e.expiresAt)
+            || (e.get('prevToken', null) == t && request.time < e.get('prevExpiresAt', request.time)));
+    }
+
+    // Birinchi kirish: zalda ega hali belgilanmagan bo'lsa ochiq
+    function bootstrapOpen(g) {
+      return signedIn() && (!exists(gymDoc(g)) || get(gymDoc(g)).data.get('ownerSet', false) != true);
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid && (
+        request.resource.data.role == 'member'
+        || (request.resource.data.role == 'owner'
+            && request.resource.data.gymIds.size() == 1
+            && bootstrapOpen(request.resource.data.gymIds[0]))
+      );
+      allow update, delete: if false;
+    }
+
+    // Telefon raqami -> a'zo (mijoz ilovasi kirishda shu yerdan topadi)
+    match /memberPhones/{key} {
+      allow get: if signedIn();
+      allow create, update: if signedIn() && cashier(request.resource.data.gymId);
+      allow delete: if false;
+    }
+
+    match /gyms/{g} {
+      allow read: if isStaff(g);
+      allow create, update: if bootstrapOpen(g)
+        && request.resource.data.ownerSet == true
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow write: if hasRole(g, ['owner']);
+
+      match /staff/{uid} {
+        allow read: if isStaff(g);
+        allow create, update: if request.auth.uid == uid && bootstrapOpen(g)
+          && request.resource.data.role == 'owner'
+          && request.resource.data.active == true;
+        allow write: if hasRole(g, ['owner']);
+      }
+      match /plans/{id}     { allow read: if signedIn(); allow write: if hasRole(g, ['owner', 'admin']); }
+      match /prices/{month} { allow read: if signedIn(); allow write: if hasRole(g, ['owner', 'admin']); }
+      match /counters/{id}  { allow read, write: if cashier(g); }
+
+      match /members/{id} {
+        // xodim hammasini, a'zo faqat o'z hujjatini o'qiydi
+        allow read: if isStaff(g) || (signedIn() && resource.data.get('uid', null) == request.auth.uid);
+        allow create, update: if cashier(g);
+        // a'zo birinchi kirishda o'z hisobini bog'laydi (faqat uid maydoni)
+        allow update: if signedIn() && resource.data.get('uid', null) == null
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid']);
+        allow delete: if false; // faqat arxivlash
+      }
+      match /subscriptions/{id} {
+        allow read: if isStaff(g) || (signedIn() && resource.data.memberId != null && linkedMember(g, resource.data.memberId));
+        allow create: if cashier(g);
+        allow update, delete: if hasRole(g, ['owner', 'admin']);
+      }
+      match /payments/{id} {
+        allow read: if cashier(g) || (signedIn() && resource.data.memberId != null && linkedMember(g, resource.data.memberId));
+        allow create: if cashier(g) && request.resource.data.amount is int && request.resource.data.amount > 0;
+        allow update: if hasRole(g, ['owner', 'admin'])
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['cancelled', 'cancelReason', 'cancelledBy', 'cancelledAt']);
+        allow delete: if false;
+      }
+      match /visits/{id} {
+        allow read: if isStaff(g) || (signedIn() && resource.data.memberId != null && linkedMember(g, resource.data.memberId));
+        // xodim qo'lda yozadi; a'zo faqat o'z telefon-QR tashrifini yozadi
+        allow create: if cashier(g) || (
+          signedIn()
+          && request.resource.data.memberUid == request.auth.uid
+          && request.resource.data.method == 'phone_qr'
+          && linkedMember(g, request.resource.data.memberId)
+          && (request.resource.data.status == 'denied'
+              || (request.resource.data.status == 'ok'
+                  && entranceOk(g, request.resource.data.get('tokenId', null))
+                  && subActive(g, request.resource.data.memberId)))
+        );
+        // a'zo faqat o'z ochiq tashrifini yopadi (outAt va baho)
+        allow update: if cashier(g) || (
+          signedIn() && resource.data.memberUid == request.auth.uid && resource.data.outAt == null
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['outAt', 'rating'])
+        );
+        allow delete: if false;
+      }
+      match /expenses/{id}     { allow read, write: if hasRole(g, ['owner', 'admin']); }
+      match /dailyStats/{day}  { allow read: if isStaff(g); allow write: if cashier(g); }
+      match /monthlyStats/{m}  { allow read: if hasRole(g, ['owner', 'admin']); allow write: if cashier(g); }
+
+      // Kirish ekrani tokeni: xodimlar yangilaydi, a'zolar o'qiydi
+      match /entrance/{id}     { allow read: if signedIn(); allow write: if cashier(g); }
+      match /requests/{id} {
+        allow read: if cashier(g) || (signedIn() && resource.data.memberUid == request.auth.uid);
+        allow create: if signedIn() && request.resource.data.memberUid == request.auth.uid
+          && linkedMember(g, request.resource.data.memberId);
+        allow update: if cashier(g);
+        allow delete: if false;
+      }
+      match /notifications/{id} {
+        allow read: if cashier(g) || (signedIn() && resource.data.memberUid == request.auth.uid);
+        allow create, update, delete: if cashier(g);
+      }
+      match /announcements/{id} { allow read: if signedIn(); allow write: if hasRole(g, ['owner', 'admin']); }
+    }
+  }
+}

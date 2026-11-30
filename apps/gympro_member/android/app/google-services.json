@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "3258002956",
+    "project_id": "gympro-dev",
+    "storage_bucket": "gympro-dev.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:3258002956:android:1599de9ac5c988bc2d0829",
+        "android_client_info": {
+          "package_name": "com.example.gympro_member"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAYwHxmng48xIb9I0p8INSUzGe-xoTqsR8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

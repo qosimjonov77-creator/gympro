@@ -89,6 +89,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               Expanded(child: Text('O\'zbek (rus tili keyingi versiyada)')),
             ]),
           )),
+          if (store.gymId == null) ...[
           _title('Demo rejim'),
           _pad(AppCard(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -118,6 +119,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
             ]),
           )),
+          ],
           const SizedBox(height: 20),
           _pad(GhostButton('Hisobdan chiqish', danger: true, onPressed: () => _logout(context))),
         ]),

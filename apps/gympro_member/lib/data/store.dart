@@ -1,9 +1,17 @@
+import 'dart:async';
 import 'dart:convert';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 import '../services/notifier.dart';
 
 DateTime dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
+
+DateTime? _tsN(dynamic v) => v is Timestamp ? v.toDate() : null;
+DateTime _ts(dynamic v) => _tsN(v) ?? DateTime.now();
+int _int(dynamic v) => (v as num?)?.toInt() ?? 0;
+String _str(dynamic v) => (v ?? '').toString();
 
 class Plan {
   final String name;
@@ -53,7 +61,23 @@ class ScanResult {
 
 enum SubStatus { none, active, expiring, expired, future }
 
-/// Holat xotirada, oxirgi surati Hive'da (my_status). Haqiqiy manba keyinchalik Firestore bo'ladi.
+class _SubRow {
+  final String planName;
+  final int price;
+  final DateTime start, end;
+  const _SubRow(this.planName, this.price, this.start, this.end);
+}
+
+class _PayRow {
+  final int receipt, amount;
+  final String method, kind;
+  final DateTime at;
+  final bool cancelled;
+  const _PayRow(this.receipt, this.amount, this.method, this.kind, this.at, this.cancelled);
+}
+
+/// Holat xotirada, oxirgi surati Hive'da (my_status).
+/// Kirgan a'zo uchun ma'lumot Firestore'dan jonli keladi (attach), qolganda mahalliy (test) rejim.
 class MemberStore extends ChangeNotifier {
   // sessiya
   bool onboarded = false;
@@ -61,13 +85,16 @@ class MemberStore extends ChangeNotifier {
   String phone = '';
   String name = '';
 
+  // Firestore bog'lanishi (a'zo kirgandan keyin)
+  String? gymId, memberId, memberUid;
+
   // obuna
   String? subPlan;
   DateTime? subStart, subEnd;
   int subPrice = 0, subPaid = 0;
   int warnDays = 3;
 
-  // zal sozlamalari (haqiqiyda gyms/{g} va entrance/current dan keladi)
+  // zal sozlamalari (entrance/current dan keladi)
   double? gymLat, gymLng;
   int radiusM = 150;
   String receptionPhone = '';
@@ -75,19 +102,160 @@ class MemberStore extends ChangeNotifier {
   final visits = <Visit>[];
   final payments = <Pay>[];
   final requests = <ExtendRequest>[];
-  final plans = const [
-    Plan('1 oylik', 30, 300000),
-    Plan('3 oylik', 90, 800000),
-    Plan('6 oylik', 180, 1500000),
-    Plan('12 oylik', 365, 2700000),
+  final plans = <Plan>[
+    const Plan('1 oylik', 30, 300000),
+    const Plan('3 oylik', 90, 800000),
+    const Plan('6 oylik', 180, 1500000),
+    const Plan('12 oylik', 365, 2700000),
   ];
   final announcements = <Announcement>[
     Announcement('Xush kelibsiz!', 'GymPro a\'zolar ilovasiga xush kelibsiz. QR orqali zalga kiring.',
         DateTime.now().subtract(const Duration(days: 1))),
   ];
   ScanResult? lastScan;
+  String? syncError;
   int _receipt = 1;
   int _seq = 0;
+
+  // ---------- Firestore ----------
+  final _streams = <StreamSubscription>[];
+  List<_SubRow> _subRows = [];
+  List<_PayRow> _payRows = [];
+  String? _pendingToken;
+  List<Announcement> _notifRows = [];
+  Future<void>? _lastWrite;
+  Object? _writeError;
+
+  bool get _attached => _streams.isNotEmpty && gymId != null && memberId != null && memberUid != null;
+
+  DocumentReference<Map<String, dynamic>> get _gymRef => FirebaseFirestore.instance.collection('gyms').doc(gymId);
+  CollectionReference<Map<String, dynamic>> get _visitsCol => _gymRef.collection('visits');
+
+  void attach({required String gym, required String member, required String uid}) {
+    if (_attached && gymId == gym && memberId == member && memberUid == uid) return;
+    _detachStreams();
+    gymId = gym;
+    memberId = member;
+    memberUid = uid;
+    final g = _gymRef;
+
+    void watch<T>(Stream<T> s, String label, void Function(T) apply) {
+      _streams.add(s.listen(apply, onError: (Object e) => _fail(label, e)));
+    }
+
+    watch(g.collection('members').doc(member).snapshots(), 'a\'zo', (s) {
+      final d = s.data();
+      if (d != null) {
+        final n = '${d['first'] ?? ''} ${d['last'] ?? ''}'.trim();
+        if (n.isNotEmpty) name = n;
+      }
+      notifyListeners();
+    });
+    watch(g.collection('subscriptions').where('memberId', isEqualTo: member).snapshots(), 'obunalar', (q) {
+      _subRows = [
+        for (final d in q.docs) _SubRow(_str(d['planName']), _int(d['price']), _ts(d['start']), _ts(d['end']))
+      ];
+      _recompute();
+    });
+    watch(g.collection('payments').where('memberId', isEqualTo: member).snapshots(), 'to\'lovlar', (q) {
+      _payRows = [
+        for (final d in q.docs)
+          _PayRow(_int(d['receiptNo']), _int(d['amount']), _str(d['method']), _str(d['kind']), _ts(d['at']),
+              d['cancelled'] == true)
+      ];
+      _recompute();
+    });
+    watch(g.collection('visits').where('memberId', isEqualTo: member).snapshots(), 'tashriflar', (q) {
+      visits
+        ..clear()
+        ..addAll([
+          for (final d in q.docs)
+            Visit(d.id, _ts(d['inAt']), _str(d['status']) == 'ok', d['denyReason'] as String?, _str(d['method']),
+                outAt: _tsN(d['outAt']), rating: (d['rating'] as num?)?.toInt())
+        ]);
+      visits.sort((a, b) => a.inAt.compareTo(b.inAt));
+      notifyListeners();
+    });
+    watch(g.collection('requests').where('memberUid', isEqualTo: uid).snapshots(), 'so\'rovlar', (q) {
+      requests
+        ..clear()
+        ..addAll([
+          for (final d in q.docs)
+            ExtendRequest(_str(d['planName']), _int(d['price']), _ts(d['createdAt']), status: _str(d['status']))
+        ]);
+      requests.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      notifyListeners();
+    });
+    watch(g.collection('plans').snapshots(), 'tariflar', (q) {
+      if (q.docs.isEmpty) return;
+      final list = [...q.docs]..sort((a, b) => _int(a['order']).compareTo(_int(b['order'])));
+      plans
+        ..clear()
+        ..addAll([for (final d in list) Plan(_str(d['name']), _int(d['days']), _int(d['price']))]);
+      notifyListeners();
+    });
+    watch(g.collection('notifications').where('memberUid', isEqualTo: uid).snapshots(), 'xabarlar', (q) {
+      announcements.removeWhere(_notifRows.contains);
+      _notifRows = [for (final d in q.docs) Announcement(_str(d['title']), _str(d['body']), _ts(d['at']))];
+      announcements.addAll(_notifRows);
+      announcements.sort((x, y) => y.at.compareTo(x.at));
+      notifyListeners();
+    });
+    watch(g.collection('announcements').snapshots(), 'e\'lonlar', (q) {
+      if (q.docs.isEmpty) return;
+      announcements
+        ..clear()
+        ..addAll([for (final d in q.docs) Announcement(_str(d['title']), _str(d['body']), _ts(d['at']))]);
+      announcements.addAll(_notifRows);
+      announcements.sort((a, b) => b.at.compareTo(a.at));
+      notifyListeners();
+    });
+  }
+
+  void _detachStreams() {
+    for (final s in _streams) {
+      s.cancel();
+    }
+    _streams.clear();
+  }
+
+  void _fail(String what, Object e) {
+    syncError = '$what: $e';
+    debugPrint('Store sync xatosi -> $syncError');
+    notifyListeners();
+  }
+
+  /// Firestore'dan kelgan obuna va to'lovlardan mahalliy maydonlarni hisoblaydi
+  void _recompute() {
+    if (_subRows.isEmpty) {
+      subPlan = null;
+      subStart = null;
+      subEnd = null;
+      subPrice = 0;
+    } else {
+      final today = dateOnly(DateTime.now());
+      final live = _subRows.where((s) => !s.end.isBefore(today)).toList();
+      final base = live.isEmpty ? [_subRows.reduce((a, b) => a.end.isAfter(b.end) ? a : b)] : live;
+      _SubRow? cur;
+      for (final s in base) {
+        if (!s.start.isAfter(today) && !s.end.isBefore(today)) cur = s;
+      }
+      cur ??= base.reduce((a, b) => a.end.isAfter(b.end) ? a : b);
+      subPlan = cur.planName;
+      subStart = base.map((s) => s.start).reduce((a, b) => a.isBefore(b) ? a : b);
+      subEnd = base.map((s) => s.end).reduce((a, b) => a.isAfter(b) ? a : b);
+      subPrice = _subRows.fold<int>(0, (a, s) => a + s.price);
+    }
+    subPaid = _payRows.where((p) => !p.cancelled && p.kind != 'oneTime').fold<int>(0, (a, p) => a + p.amount);
+    payments
+      ..clear()
+      ..addAll([
+        for (final p in _payRows)
+          if (!p.cancelled) Pay(p.receipt, p.amount, p.method, p.kind == 'debt' ? 'Qarz to\'lovi' : 'Obuna', p.at)
+      ]);
+    payments.sort((a, b) => a.at.compareTo(b.at));
+    _subChanged();
+  }
 
   // ---------- Hive ----------
   Box<String>? _box;
@@ -99,6 +267,19 @@ class MemberStore extends ChangeNotifier {
       if (raw != null) _fromJson(jsonDecode(raw) as Map<String, dynamic>);
     } catch (e) {
       debugPrint('store.load: $e');
+    }
+    // Firebase sessiyasi tugagan bo'lsa, qayta kirish kerak
+    try {
+      final u = FirebaseAuth.instance.currentUser;
+      if (loggedIn && memberId != null) {
+        if (u == null || u.uid != memberUid) {
+          loggedIn = false;
+        } else {
+          attach(gym: gymId!, member: memberId!, uid: memberUid!);
+        }
+      }
+    } catch (e) {
+      debugPrint('store.load firebase: $e');
     }
     _reschedule();
     super.notifyListeners();
@@ -123,6 +304,9 @@ class MemberStore extends ChangeNotifier {
         'loggedIn': loggedIn,
         'phone': phone,
         'name': name,
+        'gymId': gymId,
+        'memberId': memberId,
+        'memberUid': memberUid,
         'subPlan': subPlan,
         'subStart': subStart?.toIso8601String(),
         'subEnd': subEnd?.toIso8601String(),
@@ -174,6 +358,9 @@ class MemberStore extends ChangeNotifier {
     loggedIn = j['loggedIn'] as bool? ?? false;
     phone = j['phone'] as String? ?? '';
     name = j['name'] as String? ?? '';
+    gymId = j['gymId'] as String?;
+    memberId = j['memberId'] as String?;
+    memberUid = j['memberUid'] as String?;
     subPlan = j['subPlan'] as String?;
     subStart = _dt(j['subStart']);
     subEnd = _dt(j['subEnd']);
@@ -223,14 +410,23 @@ class MemberStore extends ChangeNotifier {
   }
 
   void logout() {
+    _detachStreams();
+    try {
+      FirebaseAuth.instance.signOut();
+    } catch (_) {}
     loggedIn = false;
     phone = '';
     name = '';
+    gymId = null;
+    memberId = null;
+    memberUid = null;
     subPlan = null;
     subStart = null;
     subEnd = null;
     subPrice = 0;
     subPaid = 0;
+    _subRows = [];
+    _payRows = [];
     visits.clear();
     payments.clear();
     requests.clear();
@@ -274,15 +470,37 @@ class MemberStore extends ChangeNotifier {
     return null;
   }
 
+  String _newVisitId() => _attached ? _visitsCol.doc().id : 'v${_seq++}';
+
+  /// Tashrifni Firestore'ga yozadi. Natija _lastWrite / _writeError da.
+  void _persistVisit(Visit v) {
+    if (!_attached) return;
+    _writeError = null;
+    _lastWrite = _visitsCol.doc(v.id).set({
+      'memberId': memberId,
+      'memberUid': memberUid,
+      'guest': '',
+      'method': 'phone_qr',
+      'inAt': Timestamp.fromDate(v.inAt),
+      'outAt': null,
+      'status': v.ok ? 'ok' : 'denied',
+      'denyReason': v.reason,
+      'tokenId': v.ok ? _pendingToken : null,
+    }).catchError((Object e) {
+      _writeError = e;
+    });
+  }
+
   ScanResult _deny(String reason, {bool canExtend = false}) {
-    visits.add(Visit('v${_seq++}', DateTime.now(), false, reason, 'phone_qr'));
+    final v = Visit(_newVisitId(), DateTime.now(), false, reason, 'phone_qr');
+    visits.add(v);
+    _persistVisit(v);
     lastScan = ScanResult(false, reason, canExtend: canExtend);
     notifyListeners();
     return lastScan!;
   }
 
   /// QR: gympro://in?g={gym}&t={token}[&x={tugash ms}]
-  /// x bo'lsa va 10 soniyalik qo'shimcha muddat o'tgan bo'lsa, QR eskirgan hisoblanadi.
   /// [distanceM]: null = tekshirilmaydi, < 0 = joylashuv aniqlanmadi.
   ScanResult scan(String raw, {double? distanceM}) {
     final uri = Uri.tryParse(raw.trim());
@@ -301,10 +519,60 @@ class MemberStore extends ChangeNotifier {
     if (!canEnter) {
       return _deny(status == SubStatus.none ? 'Obunangiz yo\'q' : 'Obuna muddati tugagan', canExtend: true);
     }
-    visits.add(Visit('v${_seq++}', DateTime.now(), true, null, 'phone_qr'));
+    final v = Visit(_newVisitId(), DateTime.now(), true, null, 'phone_qr');
+    visits.add(v);
+    _persistVisit(v);
     lastScan = const ScanResult(true, '');
     notifyListeners();
     return lastScan!;
+  }
+
+  /// Haqiqiy kirish: tokenni zalning entrance/current hujjati bilan solishtiradi,
+  /// keyin tashrifni yozadi (Firestore qoidalari buni serverda yana tekshiradi).
+  Future<ScanResult> scanRemote(String raw, {Future<double?> Function()? distance}) async {
+    if (!_attached) {
+      return scan(raw, distanceM: distance == null ? null : await distance());
+    }
+    final uri = Uri.tryParse(raw.trim());
+    final t = uri?.queryParameters['t'] ?? '';
+    if (uri == null || uri.scheme != 'gympro' || uri.host != 'in' || t.isEmpty) {
+      return scan(raw); // format xatosi shu yerning o'zida rad etiladi
+    }
+    final qrGym = uri.queryParameters['g'];
+    if (qrGym != null && qrGym.isNotEmpty && qrGym != gymId) {
+      return _deny('Bu boshqa zalning QR kodi');
+    }
+    try {
+      final e = (await _gymRef.collection('entrance').doc('current').get()).data();
+      if (e == null) return _deny('Kirish ekrani hozir yoqilmagan');
+      final now = DateTime.now();
+      final exp = _tsN(e['expiresAt']);
+      final prevExp = _tsN(e['prevExpiresAt']);
+      final okCur = e['token'] == t && exp != null && now.isBefore(exp);
+      final okPrev = e['prevToken'] == t && prevExp != null && now.isBefore(prevExp);
+      if (!okCur && !okPrev) return _deny('QR eskirgan. Ekrandagi yangi QR\'ni skaner qiling');
+      if (e['lat'] is num && e['lng'] is num) {
+        gymLat = (e['lat'] as num).toDouble();
+        gymLng = (e['lng'] as num).toDouble();
+      }
+      if (e['radiusM'] is num) radiusM = (e['radiusM'] as num).toInt();
+    } on FirebaseException catch (e) {
+      return _deny('Zal bilan bog\'lanib bo\'lmadi (${e.code})');
+    }
+    final dist = distance == null ? null : await distance();
+    _pendingToken = t;
+    final r = scan(raw, distanceM: dist);
+    if (!r.ok) return r;
+    final vid = openVisit?.id;
+    await _lastWrite;
+    if (_writeError != null) {
+      debugPrint('Tashrif yozilmadi: $_writeError');
+      visits.removeWhere((v) => v.id == vid);
+      lastScan = const ScanResult(false, 'Kirish tasdiqlanmadi: QR eskirgan yoki obunangiz faol emas');
+      notifyListeners();
+      return lastScan!;
+    }
+    return r;
   }
 
   void checkOut(int? rating) {
@@ -313,6 +581,12 @@ class MemberStore extends ChangeNotifier {
     v.outAt = DateTime.now();
     v.rating = rating;
     notifyListeners();
+    if (_attached) {
+      _visitsCol.doc(v.id).update({
+        'outAt': Timestamp.fromDate(v.outAt!),
+        'rating': rating,
+      }).catchError((Object e) => _fail('chiqish', e));
+    }
   }
 
   // ---------- tashriflar statistikasi ----------
@@ -328,8 +602,19 @@ class MemberStore extends ChangeNotifier {
 
   // ---------- uzaytirish so'rovi ----------
   void requestExtend(Plan p) {
-    requests.add(ExtendRequest(p.name, p.price, DateTime.now()));
+    final now = DateTime.now();
+    requests.add(ExtendRequest(p.name, p.price, now));
     notifyListeners();
+    if (_attached) {
+      _gymRef.collection('requests').doc().set({
+        'memberId': memberId,
+        'memberUid': memberUid,
+        'planName': p.name,
+        'price': p.price,
+        'status': 'new',
+        'createdAt': Timestamp.fromDate(now),
+      }).catchError((Object e) => _fail('so\'rov', e));
+    }
   }
 
   // ---------- eslatmalar ----------
@@ -368,7 +653,7 @@ class MemberStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ---------- obuna berish (hozircha demo; haqiqiyda admin sotadi) ----------
+  // ---------- obuna berish (faqat mahalliy test rejimi; haqiqiyda admin sotadi) ----------
   /// Tugash = boshlanish + (kunlar - 1)
   void setSubscription(Plan p, DateTime start, int paid) {
     final s = dateOnly(start);

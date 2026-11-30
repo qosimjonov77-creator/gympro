@@ -1,9 +1,44 @@
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import '../../app/theme.dart';
+import '../../data/auth.dart';
 
-class LoginScreen extends StatelessWidget {
+class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final email = TextEditingController();
+  final pass = TextEditingController();
+  String? error;
+  bool busy = false;
+
+  Future<void> _submit() async {
+    if (busy) return;
+    if (email.text.trim().isEmpty || pass.text.isEmpty) {
+      setState(() => error = 'Email va parolni kiriting');
+      return;
+    }
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    final err = await auth.signIn(email.text, pass.text);
+    if (!mounted) return;
+    setState(() {
+      busy = false;
+      error = err;
+    });
+  }
+
+  @override
+  void dispose() {
+    email.dispose();
+    pass.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -45,17 +80,33 @@ class LoginScreen extends StatelessWidget {
                     const Text('Xodim sifatida kirish',
                         style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
                     const SizedBox(height: 24),
-                    const TextField(decoration: InputDecoration(labelText: 'Email')),
+                    TextField(
+                      controller: email,
+                      keyboardType: TextInputType.emailAddress,
+                      decoration: const InputDecoration(labelText: 'Email'),
+                    ),
                     const SizedBox(height: 14),
-                    const TextField(obscureText: true, decoration: InputDecoration(labelText: 'Parol')),
+                    TextField(
+                      controller: pass,
+                      obscureText: true,
+                      onSubmitted: (_) => _submit(),
+                      decoration: const InputDecoration(labelText: 'Parol'),
+                    ),
                     Align(
                       alignment: Alignment.centerRight,
                       child: TextButton(
-                        onPressed: () => showDialog(context: context, builder: (_) => const _ResetDialog()),
+                        onPressed: () => showDialog(
+                          context: context,
+                          builder: (_) => _ResetDialog(initialEmail: email.text),
+                        ),
                         child: const Text('Parolni unutdingizmi?'),
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: Text(error!, style: const TextStyle(color: AppColors.danger)),
+                      ),
                     SizedBox(
                       width: double.infinity,
                       height: 48,
@@ -64,8 +115,14 @@ class LoginScreen extends StatelessWidget {
                           backgroundColor: AppColors.lime,
                           foregroundColor: AppColors.ink,
                         ),
-                        onPressed: () => context.go('/gyms'),
-                        child: const Text('Kirish', style: TextStyle(fontWeight: FontWeight.w700)),
+                        onPressed: busy ? null : _submit,
+                        child: busy
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.ink),
+                              )
+                            : const Text('Kirish', style: TextStyle(fontWeight: FontWeight.w700)),
                       ),
                     ),
                   ],
@@ -80,21 +137,54 @@ class LoginScreen extends StatelessWidget {
 }
 
 /// D-02
-class _ResetDialog extends StatelessWidget {
-  const _ResetDialog();
+class _ResetDialog extends StatefulWidget {
+  final String initialEmail;
+  const _ResetDialog({required this.initialEmail});
+
+  @override
+  State<_ResetDialog> createState() => _ResetDialogState();
+}
+
+class _ResetDialogState extends State<_ResetDialog> {
+  late final c = TextEditingController(text: widget.initialEmail);
+  String? message;
+  bool ok = false;
+  bool busy = false;
+
+  Future<void> _send() async {
+    if (c.text.trim().isEmpty) {
+      setState(() => message = 'Emailni kiriting');
+      return;
+    }
+    setState(() => busy = true);
+    final err = await auth.resetPassword(c.text);
+    if (!mounted) return;
+    setState(() {
+      busy = false;
+      ok = err == null;
+      message = err ?? 'Tiklash havolasi emailga yuborildi';
+    });
+  }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
         title: const Text('Parolni tiklash'),
-        content: const SizedBox(
+        content: SizedBox(
           width: 340,
-          child: TextField(decoration: InputDecoration(labelText: 'Email')),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            TextField(controller: c, decoration: const InputDecoration(labelText: 'Email')),
+            if (message != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(message!, style: TextStyle(color: ok ? AppColors.ok : AppColors.danger)),
+              ),
+          ]),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Bekor qilish')),
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Yopish')),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: AppColors.lime, foregroundColor: AppColors.ink),
-            onPressed: () => Navigator.pop(context),
+            onPressed: busy ? null : _send,
             child: const Text('Havola yuborish'),
           ),
         ],
